@@ -112,6 +112,10 @@
   </nav>
 </header>
 
+<div id="cloudWaitBanner" style="display:none; background:#FFF5E6; color:#9C4221; border:1px solid #F6AD55; border-radius:12px; margin:12px 16px 0; padding:12px 14px; font-size:13px; font-weight:600; line-height:1.4;">
+  ⚠️ Pa lidhje me cloud-in. Të dhënat që sheh janë kopja e ruajtur në këtë telefon dhe mund të jenë të vjetra. Mos shto apo ndrysho asgjë derisa të zhduket ky njoftim.
+</div>
+
 <div class="container">
   <!-- SUMMARY -->
   <div id="section-summary" class="section active">
@@ -343,7 +347,19 @@
     if (r.currentPeriod) state.currentPeriod = r.currentPeriod;
   }
 
-  function finishLoadState() {
+  // A e kemi parë gjendjen e fundit nga cloud-i në këtë hapje të app-it?
+  // Derisa të mos e kemi parë (p.sh. telefoni pa internet), kjo pajisje NUK
+  // shkruan në cloud dhe NUK e mbyll muajin, sepse kopja e saj lokale mund të
+  // jetë e vjetër dhe do t'i mbishkruante të dhënat e pajisjes tjetër.
+  let cloudVerified = false;
+  const CLOUD_FETCH_TIMEOUT_MS = 8000;
+
+  function setCloudWaiting(waiting) {
+    const b = document.getElementById('cloudWaitBanner');
+    if (b) b.style.display = waiting ? 'block' : 'none';
+  }
+
+  function finishLoadState(skipRollover) {
     // Mbyllja automatike e muajit vendoset VETËM pasi të kemi gjendjen më të
     // fundit (nga cloud-i, nëse sinkronizimi është aktiv). Një pajisje që nuk
     // është hapur prej kohësh mund të ketë ende një `currentPeriod` të
@@ -351,8 +367,10 @@
     // dhënat e fundit nga cloud-i, ajo do të fillonte gabimisht një mbyllje
     // muaji mbi gjendjen e saj të vjetër dhe do ta mbishkruante (zerontë)
     // gjendjen e re të pajisjes tjetër që e kishte përditësuar ndërkohë.
-    const didRollover = checkMonthRollover();
-    if (didRollover) saveState();
+    if (!skipRollover) {
+      const didRollover = checkMonthRollover();
+      if (didRollover) saveState();
+    }
     updateSyncUI(); renderAll();
     if (state.isSynced && state.syncPassword && isFirebaseInitialized) startRealtimeSync();
   }
@@ -373,27 +391,50 @@
     }
 
     if (state.isSynced && state.syncPassword && isFirebaseInitialized && db) {
-      db.collection('budgets').doc(state.syncPassword).get().then(doc => {
-        if (doc.exists) applyRemoteSnapshot(doc.data());
-        finishLoadState();
-      }).catch(err => {
+      let settled = false;
+      const onCloudUnavailable = (err) => {
+        if (settled) return; settled = true;
         console.error("Marrja e gjendjes nga cloud-i dështoi:", err);
-        finishLoadState(); // vazhdo me gjendjen lokale nëse cloud-i s'përgjigjet
-      });
+        // Pa cloud: shfaq kopjen lokale, por mos e mbyll muajin dhe mos shkruaj
+        // në cloud. Lidhja real-time e kryen kontrollin kur të kthehet interneti.
+        cloudVerified = false;
+        setCloudWaiting(true);
+        finishLoadState(true);
+      };
+      const timer = setTimeout(() => onCloudUnavailable(new Error('timeout')), CLOUD_FETCH_TIMEOUT_MS);
+      db.collection('budgets').doc(state.syncPassword).get({ source: 'server' }).then(doc => {
+        if (settled) return; settled = true; clearTimeout(timer);
+        if (doc.exists) applyRemoteSnapshot(doc.data());
+        cloudVerified = true;
+        setCloudWaiting(false);
+        finishLoadState(false);
+      }).catch(err => { clearTimeout(timer); onCloudUnavailable(err); });
     } else {
-      finishLoadState();
+      finishLoadState(false);
     }
   }
 
   function saveState() {
     localStorage.setItem('buxheti_state', JSON.stringify(state));
-    if (state.isSynced && db) db.collection('budgets').doc(state.syncPassword).set(state).catch(err => console.error("Sync failed:", err));
+    if (state.isSynced && db && cloudVerified) db.collection('budgets').doc(state.syncPassword).set(state).catch(err => console.error("Sync failed:", err));
   }
 
   function startRealtimeSync() {
     if (!db || !state.syncPassword) return;
     if (unsubscribe) unsubscribe();
     unsubscribe = db.collection('budgets').doc(state.syncPassword).onSnapshot((doc) => {
+      const fromServer = !(doc.metadata && doc.metadata.fromCache);
+      if (!cloudVerified) {
+        // Ende pa e parë cloud-in: prit përgjigjen e parë nga serveri.
+        if (!fromServer) return;
+        if (doc.exists) applyRemoteSnapshot(doc.data());
+        cloudVerified = true;
+        setCloudWaiting(false);
+        // Vetëm tani, me gjendjen e fundit, kontrollo nëse ka filluar muaj i ri.
+        if (checkMonthRollover()) saveState();
+        localStorage.setItem('buxheti_state', JSON.stringify(state)); renderAll();
+        return;
+      }
       if (doc.exists) {
         applyRemoteSnapshot(doc.data());
         localStorage.setItem('buxheti_state', JSON.stringify(state)); renderAll();
@@ -410,7 +451,10 @@
     const activating = !state.isSynced;
     state.isSynced = activating;
     if (activating) {
-      db.collection('budgets').doc(pwd).get().then(doc => {
+      cloudVerified = false;
+      db.collection('budgets').doc(pwd).get({ source: 'server' }).then(doc => {
+        cloudVerified = true;
+        setCloudWaiting(false);
         if (doc.exists) {
           applyRemoteSnapshot(doc.data());
           checkMonthRollover();
@@ -421,9 +465,16 @@
         }
         startRealtimeSync();
         updateSyncUI(true);
+      }).catch(err => {
+        console.error("Aktivizimi i sinkronizimit dështoi:", err);
+        state.isSynced = false;
+        localStorage.setItem('buxheti_state', JSON.stringify(state));
+        updateSyncUI(false);
+        alert("Nuk u arrit lidhja me cloud-in. Kontrollo internetin dhe provo përsëri.");
       });
     } else {
       if (unsubscribe) unsubscribe();
+      setCloudWaiting(false);
       updateSyncUI(false);
       localStorage.setItem('buxheti_state', JSON.stringify(state));
     }
