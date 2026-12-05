@@ -334,6 +334,29 @@
     return true;
   }
 
+  function applyRemoteSnapshot(r) {
+    state.transactions = r.transactions || []; state.fixedExpenses = r.fixedExpenses || [];
+    state.goals = r.goals || []; state.debts = r.debts || []; state.bonuses = r.bonuses || [];
+    state.payments = r.payments || []; state.budgets = r.budgets || { total: 0 };
+    state.categories = r.categories || state.categories; state.categoryLimits = r.categoryLimits || {};
+    if (r.archives) state.archives = r.archives;
+    if (r.currentPeriod) state.currentPeriod = r.currentPeriod;
+  }
+
+  function finishLoadState() {
+    // Mbyllja automatike e muajit vendoset VETËM pasi të kemi gjendjen më të
+    // fundit (nga cloud-i, nëse sinkronizimi është aktiv). Një pajisje që nuk
+    // është hapur prej kohësh mund të ketë ende një `currentPeriod` të
+    // vjetëruar lokalisht; nëse do ta kontrollonim para se të merrnim të
+    // dhënat e fundit nga cloud-i, ajo do të fillonte gabimisht një mbyllje
+    // muaji mbi gjendjen e saj të vjetër dhe do ta mbishkruante (zerontë)
+    // gjendjen e re të pajisjes tjetër që e kishte përditësuar ndërkohë.
+    const didRollover = checkMonthRollover();
+    if (didRollover) saveState();
+    updateSyncUI(); renderAll();
+    if (state.isSynced && state.syncPassword && isFirebaseInitialized) startRealtimeSync();
+  }
+
   function loadState() {
     const saved = localStorage.getItem('buxheti_state');
     if (saved) {
@@ -348,10 +371,18 @@
       addIdsAndDates(state.transactions); addIdsAndDates(state.fixedExpenses); addIdsAndDates(state.goals); addIdsAndDates(state.debts); addIdsAndDates(state.bonuses);
       state.debts.forEach(d => { if(!d.originalAmount) d.originalAmount = d.amount; });
     }
-    const didRollover = checkMonthRollover();
-    if (didRollover) saveState();
-    updateSyncUI(); renderAll();
-    if (state.isSynced && state.syncPassword && isFirebaseInitialized) startRealtimeSync();
+
+    if (state.isSynced && state.syncPassword && isFirebaseInitialized && db) {
+      db.collection('budgets').doc(state.syncPassword).get().then(doc => {
+        if (doc.exists) applyRemoteSnapshot(doc.data());
+        finishLoadState();
+      }).catch(err => {
+        console.error("Marrja e gjendjes nga cloud-i dështoi:", err);
+        finishLoadState(); // vazhdo me gjendjen lokale nëse cloud-i s'përgjigjet
+      });
+    } else {
+      finishLoadState();
+    }
   }
 
   function saveState() {
@@ -364,13 +395,7 @@
     if (unsubscribe) unsubscribe();
     unsubscribe = db.collection('budgets').doc(state.syncPassword).onSnapshot((doc) => {
       if (doc.exists) {
-        const r = doc.data();
-        state.transactions = r.transactions || []; state.fixedExpenses = r.fixedExpenses || [];
-        state.goals = r.goals || []; state.debts = r.debts || []; state.bonuses = r.bonuses || [];
-        state.payments = r.payments || []; state.budgets = r.budgets || { total: 0 };
-        state.categories = r.categories || state.categories; state.categoryLimits = r.categoryLimits || {};
-        if (r.archives) state.archives = r.archives;
-        if (r.currentPeriod) state.currentPeriod = r.currentPeriod;
+        applyRemoteSnapshot(doc.data());
         localStorage.setItem('buxheti_state', JSON.stringify(state)); renderAll();
       }
     }, (err) => { document.getElementById('syncError').innerText = "Gabim: " + err.message; document.getElementById('syncError').style.display = 'block'; });
@@ -387,13 +412,7 @@
     if (activating) {
       db.collection('budgets').doc(pwd).get().then(doc => {
         if (doc.exists) {
-          const r = doc.data();
-          state.transactions = r.transactions || []; state.fixedExpenses = r.fixedExpenses || [];
-          state.goals = r.goals || []; state.debts = r.debts || []; state.bonuses = r.bonuses || [];
-          state.payments = r.payments || []; state.budgets = r.budgets || { total: 0 };
-          state.categories = r.categories || state.categories; state.categoryLimits = r.categoryLimits || {};
-          if (r.archives) state.archives = r.archives;
-          if (r.currentPeriod) state.currentPeriod = r.currentPeriod;
+          applyRemoteSnapshot(doc.data());
           checkMonthRollover();
           localStorage.setItem('buxheti_state', JSON.stringify(state));
           renderAll();
